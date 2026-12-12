@@ -21,6 +21,8 @@ import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
 import java.io.IOException;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.Reader;
@@ -157,7 +159,7 @@ public abstract class XMLStreamReaderFactory {
     public static XMLStreamReader create(@Nullable String systemId, InputStream in, @Nullable String encoding, boolean rejectDTDs) {
         return (encoding == null)
                 ? create(systemId, in, rejectDTDs)
-                : get().doCreate(systemId,in,encoding,rejectDTDs);
+                : get().doCreateWithEncoding(systemId,in,encoding,rejectDTDs);
     }
 
     public static XMLStreamReader create(@Nullable String systemId, Reader reader, boolean rejectDTDs) {
@@ -199,7 +201,12 @@ public abstract class XMLStreamReaderFactory {
 
     public abstract XMLStreamReader doCreate(String systemId, InputStream in, boolean rejectDTDs);
 
-    private XMLStreamReader doCreate(String systemId, InputStream in, @NotNull String encoding, boolean rejectDTDs) {
+    /**
+     * Creates a reader for a byte stream whose encoding is known (e.g. from the HTTP Content-Type).
+     * The default wraps the stream in an {@link InputStreamReader}. Package-private hook: only the nested
+     * factories of this class override it, when their parser can decode the stream itself.
+     */
+    XMLStreamReader doCreateWithEncoding(String systemId, InputStream in, @NotNull String encoding, boolean rejectDTDs) {
         Reader reader;
         try {
             reader = new InputStreamReader(in, encoding);
@@ -401,7 +408,7 @@ public abstract class XMLStreamReaderFactory {
      * This is useful when you know your {@link XMLInputFactory} is thread-safe by itself.
      */
     public static class NoLock extends XMLStreamReaderFactory {
-        private final XMLInputFactory xif;
+        final XMLInputFactory xif;
 
         public NoLock(XMLInputFactory xif) {
             this.xif = xif;
@@ -552,6 +559,35 @@ public abstract class XMLStreamReaderFactory {
             } catch (Throwable t) {
                 //ignore - this should not happen Woodstox 4.1.2 or later (maybe older version of Woodstox).
             	LOGGER.log(Level.WARNING, "Expected property not found in Woodstox input factory: '{0}'", P_RETURN_NULL_FOR_DEFAULT_NAMESPACE);
+            }
+        }
+
+        @Override
+        XMLStreamReader doCreateWithEncoding(String systemId, InputStream in, @NotNull String encoding, boolean rejectDTDs) {
+            // Woodstox only (see its decoders: this reasoning does not hold for other StAX parsers).
+            // The StAX API cannot pass a system id together with an encoding. Only UTF-8 and ISO-8859-1 take
+            // the parser's own decoder: the other charsets have no gain that matters or are decoded differently
+            // from the JDK (UTF-32 without byte order is little endian, US-ASCII rejects bytes above 0x7F).
+            if (systemId != null || !isUtf8OrLatin1(encoding)) {
+                return super.doCreateWithEncoding(systemId, in, encoding, rejectDTDs);
+            }
+            try {
+                // lets the parser decode the stream itself instead of going through an InputStreamReader
+                return xif.createXMLStreamReader(in, encoding);
+            } catch (XMLStreamException e) {
+                throw new XMLReaderException("stax.cantCreate",e);
+            }
+        }
+
+        private static boolean isUtf8OrLatin1(String encoding) {
+            if ("UTF-8".equalsIgnoreCase(encoding)) {
+                return true;
+            }
+            try {
+                Charset cs = Charset.forName(encoding);
+                return cs == StandardCharsets.UTF_8 || cs == StandardCharsets.ISO_8859_1;
+            } catch (IllegalArgumentException e) {
+                return false;   // illegal or unsupported name: reported by the InputStreamReader path
             }
         }
 
